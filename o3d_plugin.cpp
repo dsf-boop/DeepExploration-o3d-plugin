@@ -257,8 +257,8 @@ static bool ParseO3DData(const uint8_t* data, size_t fileSize, O3D_Model& model)
                 for (uint16_t i = 0; i < mat_count; i++) {
                     if (pos + 44 > fileSize) return false;
                     memcpy(model.materials[i].faceColor, data + pos, 16); pos += 16;
-                    memcpy(model.materials[i].emissiveColor, data + pos, 12); pos += 12;
                     memcpy(model.materials[i].specularColor, data + pos, 12); pos += 12;
+                    memcpy(model.materials[i].emissiveColor, data + pos, 12); pos += 12;
                     memcpy(&model.materials[i].power, data + pos, 4); pos += 4;
 
                     if (pos >= fileSize) return false;
@@ -440,8 +440,8 @@ static bool SerializeO3D(const O3D_Model& model, std::vector<uint8_t>& buf) {
 
     for (const auto& mat : model.materials) {
         buf.insert(buf.end(), (const uint8_t*)mat.faceColor, (const uint8_t*)mat.faceColor + 16);
-        buf.insert(buf.end(), (const uint8_t*)mat.emissiveColor, (const uint8_t*)mat.emissiveColor + 12);
         buf.insert(buf.end(), (const uint8_t*)mat.specularColor, (const uint8_t*)mat.specularColor + 12);
+        buf.insert(buf.end(), (const uint8_t*)mat.emissiveColor, (const uint8_t*)mat.emissiveColor + 12);
         buf.insert(buf.end(), (const uint8_t*)&mat.power, (const uint8_t*)&mat.power + 4);
         uint8_t tlen = (uint8_t)mat.texFileName.length();
         buf.push_back(tlen);
@@ -1365,8 +1365,38 @@ static inline unsigned int Material_GetParam(P_e3_MATERIAL mat, int paramId, uns
 static std::map<void*, std::vector<float>> s_originalMatrix;
 // Map to preserve original texture file names for materials (to prevent loss of Cyrillic/encoding on export)
 static std::map<void*, std::string> s_originalTexName;
+// Map to preserve original specular power (DE clamps power < 2.0 to 2.0 on GL prepare)
+static std::map<void*, float> s_originalPower;
 static std::vector<float> s_lastImportedMatrix;
 static bool s_hasLastImportedMatrix = false;
+
+struct SceneMaterialCache {
+    std::map<std::string, P_e3_MATERIAL> materials;
+    std::map<std::string, int> nameCounts;
+    bool deduplicateAcrossMeshes = true;
+};
+
+static inline uint32_t FloatToBits(float f) {
+    if (f == 0.0f) f = 0.0f; // normalize -0.0f to +0.0f
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static std::string BuildMaterialCacheKey(const O3D_Material& mat, const char* fallbackName) {
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "|%08x,%08x,%08x,%08x|%08x,%08x,%08x|%08x,%08x,%08x|%08x",
+             FloatToBits(mat.faceColor[0]), FloatToBits(mat.faceColor[1]),
+             FloatToBits(mat.faceColor[2]), FloatToBits(mat.faceColor[3]),
+             FloatToBits(mat.specularColor[0]), FloatToBits(mat.specularColor[1]), FloatToBits(mat.specularColor[2]),
+             FloatToBits(mat.emissiveColor[0]), FloatToBits(mat.emissiveColor[1]), FloatToBits(mat.emissiveColor[2]),
+             FloatToBits(mat.power));
+    if (!mat.texFileName.empty()) {
+        return mat.texFileName + buf;
+    }
+    return std::string("__notex__") + (fallbackName ? fallbackName : "") + buf;
+}
 
 static std::vector<std::wstring> GetCandidateWideStrings(const std::string& str) {
     std::vector<std::wstring> candidates;
@@ -1434,7 +1464,7 @@ static std::vector<std::wstring> GetCandidateWideStrings(const std::string& str)
 
 static bool ImportMeshToScene(P_e3_SCENE scene, const O3D_Model& model, const char* nodeName,
                              const wchar_t* modelDir, const wchar_t* baseDir, bool preservePivot,
-                             std::map<std::string, P_e3_MATERIAL>& matCache) {
+                             SceneMaterialCache& matCache) {
     // Create child node with mesh in scene
     P_e3_NODE node = Scene_CreateMeshChild(scene, nodeName);
     if (!node) {
@@ -1452,21 +1482,34 @@ static bool ImportMeshToScene(P_e3_SCENE scene, const O3D_Model& model, const ch
     std::vector<P_e3_MATERIAL> deMaterials;
 
     if (model.materials.empty()) {
-        auto it = matCache.find("__default__");
         P_e3_MATERIAL mat = NULL;
-        if (it != matCache.end()) {
-            mat = it->second;
-        } else {
+        if (matCache.deduplicateAcrossMeshes) {
+            auto it = matCache.materials.find("__default__");
+            if (it != matCache.materials.end()) {
+                mat = it->second;
+            }
+        }
+        if (!mat) {
             mat = Scene_CreateMaterial(scene);
             if (mat) {
-                Material_SetNameA(mat, "DefaultMaterial");
+                int count = ++matCache.nameCounts["defaultmaterial"];
+                char defName[64];
+                if (count > 1) {
+                    snprintf(defName, sizeof(defName), "DefaultMaterial_%d", count - 1);
+                } else {
+                    strcpy(defName, "DefaultMaterial");
+                }
+                Material_SetNameA(mat, defName);
                 float defDiff[3] = { 0.8f, 0.8f, 0.8f };
                 Material_SetParam(mat, 0xc9, (unsigned int)defDiff, 1);
-                matCache["__default__"] = mat;
+                if (matCache.deduplicateAcrossMeshes) {
+                    matCache.materials["__default__"] = mat;
+                }
             }
         }
         if (mat) deMaterials.push_back(mat);
     } else {
+        std::vector<std::pair<std::string, P_e3_MATERIAL>> pendingCacheEntries;
         for (size_t m = 0; m < model.materials.size(); m++) {
             const auto& o3dMat = model.materials[m];
             char mName[MAX_PATH];
@@ -1487,12 +1530,15 @@ static bool ImportMeshToScene(P_e3_SCENE scene, const O3D_Model& model, const ch
                 snprintf(mName, sizeof(mName), "Material_%u", (unsigned int)m);
             }
 
-            // Check if material already exists in cache
-            std::string cacheKey = mName;
-            auto it = matCache.find(cacheKey);
-            if (it != matCache.end() && it->second) {
-                deMaterials.push_back(it->second);
-                continue;
+            // Key cache by texture filename AND all O3D material parameters (Diffuse, Specular, Emissive, Power)
+            // so materials with the same texture but different properties are NEVER merged.
+            std::string cacheKey = BuildMaterialCacheKey(o3dMat, mName);
+            if (matCache.deduplicateAcrossMeshes) {
+                auto it = matCache.materials.find(cacheKey);
+                if (it != matCache.materials.end() && it->second) {
+                    deMaterials.push_back(it->second);
+                    continue;
+                }
             }
 
             P_e3_MATERIAL mat = Scene_CreateMaterial(scene);
@@ -1500,7 +1546,24 @@ static bool ImportMeshToScene(P_e3_SCENE scene, const O3D_Model& model, const ch
                 if (!o3dMat.texFileName.empty()) {
                     s_originalTexName[mat] = o3dMat.texFileName;
                 }
-                Material_SetNameA(mat, mName);
+                s_originalPower[mat] = o3dMat.power;
+
+                // Ensure unique Deep Exploration material name (prevents name collision in DE UI and external exporters)
+                std::string lowerName = mName;
+                for (size_t k = 0; k < lowerName.size(); k++) {
+                    if (lowerName[k] >= 'A' && lowerName[k] <= 'Z') {
+                        lowerName[k] = (char)(lowerName[k] + ('a' - 'A'));
+                    }
+                }
+                int nameCount = ++matCache.nameCounts[lowerName];
+                char uniqueName[MAX_PATH];
+                if (nameCount > 1) {
+                    snprintf(uniqueName, sizeof(uniqueName), "%s_%d", mName, nameCount - 1);
+                } else {
+                    strncpy(uniqueName, mName, sizeof(uniqueName) - 1);
+                    uniqueName[sizeof(uniqueName) - 1] = '\0';
+                }
+                Material_SetNameA(mat, uniqueName);
 
                 // Diffuse Color (0xc9, type 1: 3 floats)
                 Material_SetParam(mat, 0xc9, (unsigned int)o3dMat.faceColor, 1);
@@ -1663,16 +1726,23 @@ static bool ImportMeshToScene(P_e3_SCENE scene, const O3D_Model& model, const ch
                         }
                     }
 
-                    PluginLog("ImportMeshToScene: Material '%s', tex='%s' -> finalTex='%s' (found=%d)\n",
-                              mName, o3dMat.texFileName.c_str(), finalTexPath.c_str(), found ? 1 : 0);
+                    PluginLog("ImportMeshToScene: Material '%s' (tex='%s') -> finalTex='%s' (found=%d)\n",
+                              uniqueName, o3dMat.texFileName.c_str(), finalTexPath.c_str(), found ? 1 : 0);
 
                     Material_SetParam(mat, 0x4008, (unsigned int)finalTexPath.c_str(), 0xc);
                     unsigned int flags = Material_GetParam(mat, 0x4001, 0, 1);
                     Material_SetParam(mat, 0x4001, flags | 8, 1); // Enable texture mapping
                 }
 
-                matCache[cacheKey] = mat;
+                pendingCacheEntries.push_back(std::make_pair(cacheKey, mat));
                 deMaterials.push_back(mat);
+            }
+        }
+        if (matCache.deduplicateAcrossMeshes) {
+            for (const auto& entry : pendingCacheEntries) {
+                if (matCache.materials.find(entry.first) == matCache.materials.end()) {
+                    matCache.materials[entry.first] = entry.second;
+                }
             }
         }
     }
@@ -1831,6 +1901,7 @@ static unsigned int DoImportConfig(P_e3_SCENE scene, const wchar_t* cfgPath, boo
 
     s_originalMatrix.clear();
     s_originalTexName.clear();
+    s_originalPower.clear();
 
     FILE* f = _wfopen(cfgPath, L"r");
     if (!f) {
@@ -1844,7 +1915,8 @@ static unsigned int DoImportConfig(P_e3_SCENE scene, const wchar_t* cfgPath, boo
     if (!pSep) pSep = wcsrchr(baseDir, L'/');
     if (pSep) *pSep = L'\0';
 
-    std::map<std::string, P_e3_MATERIAL> matCache;
+    SceneMaterialCache matCache;
+    matCache.deduplicateAcrossMeshes = true;
     std::map<std::string, int> nameCounts;
     int importedCount = 0;
     int totalMeshesFound = 0;
@@ -2006,7 +2078,7 @@ static unsigned int DoImportConfig(P_e3_SCENE scene, const wchar_t* cfgPath, boo
 
     fclose(f);
     PluginLog("DoImportConfig: Done! Found %d mesh tags, successfully imported %d meshes, unique materials: %u\n",
-              totalMeshesFound, importedCount, (unsigned int)matCache.size());
+              totalMeshesFound, importedCount, (unsigned int)matCache.materials.size());
 
     return (importedCount > 0) ? 1 : 0;
 }
@@ -2023,6 +2095,7 @@ static unsigned int DoImport(P_e3_STREAM stream, P_e3_SCENE scene, void* options
 
     s_originalMatrix.clear();
     s_originalTexName.clear();
+    s_originalPower.clear();
 
     bool preservePivot = true;
     if (options && !IsBadReadPtr(options, sizeof(void*))) {
@@ -2063,7 +2136,8 @@ static unsigned int DoImport(P_e3_STREAM stream, P_e3_SCENE scene, void* options
         char* pDot = strrchr(rawName, '.');
         if (pDot) *pDot = '\0';
 
-        std::map<std::string, P_e3_MATERIAL> matCache;
+        SceneMaterialCache matCache;
+        matCache.deduplicateAcrossMeshes = true;
         std::map<std::string, int> nameCounts;
         int importedCount = 0;
 
@@ -2120,7 +2194,8 @@ static unsigned int DoImport(P_e3_STREAM stream, P_e3_SCENE scene, void* options
         WideCharToMultiByte(CP_ACP, 0, wBase, -1, nodeName, MAX_PATH, NULL, NULL);
     }
 
-    std::map<std::string, P_e3_MATERIAL> matCache;
+    SceneMaterialCache matCache;
+    matCache.deduplicateAcrossMeshes = false; // Always preserve exact per-material slots for single O3D import
     if (!ImportMeshToScene(scene, model, nodeName, modelDir, NULL, preservePivot, matCache)) {
         PluginLog("DoImport: ImportMeshToScene failed\n");
         return 0;
@@ -2259,8 +2334,28 @@ static void ReadMaterialProperties(P_e3_MATERIAL mat, O3D_Material& outMat) {
         outMat.emissiveColor[1] = emis[1];
         outMat.emissiveColor[2] = emis[2];
     }
-    float pwr = 1.0f;
-    if (Material_GetParam(mat, 0xe0, (unsigned int)&pwr, 3) && pwr > 0.0f) {
+    float pwr = 0.0f;
+    bool gotPwr = (Material_GetParam(mat, 0xe0, (unsigned int)&pwr, 3) != 0);
+    float gloss = 0.0f;
+    bool gotGloss = (Material_GetParam(mat, 0xdd, (unsigned int)&gloss, 3) != 0);
+
+    auto itPwr = s_originalPower.find(mat);
+    if (gotPwr && pwr > 0.0f) {
+        if (itPwr != s_originalPower.end() && itPwr->second < 2.0f && fabsf(pwr - 2.0f) < 1e-4f) {
+            outMat.power = itPwr->second;
+        } else {
+            outMat.power = pwr;
+        }
+    } else if (gotGloss && fabsf(gloss) > 1e-6f) {
+        float computed = 2.0f * powf(2.0f, 10.0f * gloss);
+        if (itPwr != s_originalPower.end() && fabsf(computed - itPwr->second) < 1e-3f) {
+            outMat.power = itPwr->second;
+        } else {
+            outMat.power = computed;
+        }
+    } else if (itPwr != s_originalPower.end()) {
+        outMat.power = itPwr->second;
+    } else if (gotPwr && pwr >= 0.0f) {
         outMat.power = pwr;
     }
     char texBuf[MAX_PATH] = {0};
@@ -2507,21 +2602,18 @@ static void ExportMeshNode(P_e3_NODE node, ExportContext* ctx) {
         if (!fMat) fMat = defaultMat;
 
         uint16_t matId = 0;
-        if (fMat) {
-            auto it = ctx->matMap.find(fMat);
-            if (it != ctx->matMap.end()) {
-                matId = it->second;
-            } else {
-                matId = (uint16_t)ctx->model->materials.size();
-                O3D_Material outMat;
-                outMat.faceColor[0] = 0.8f; outMat.faceColor[1] = 0.8f; outMat.faceColor[2] = 0.8f; outMat.faceColor[3] = 1.0f;
-                outMat.emissiveColor[0] = 0.0f; outMat.emissiveColor[1] = 0.0f; outMat.emissiveColor[2] = 0.0f;
-                outMat.specularColor[0] = 0.0f; outMat.specularColor[1] = 0.0f; outMat.specularColor[2] = 0.0f;
-                outMat.power = 1.0f;
+        auto it = ctx->matMap.find(fMat);
+        if (it != ctx->matMap.end()) {
+            matId = it->second;
+        } else {
+            matId = (uint16_t)ctx->model->materials.size();
+            O3D_Material outMat;
+            outMat.faceColor[0] = 0.8f; outMat.faceColor[1] = 0.8f; outMat.faceColor[2] = 0.8f; outMat.faceColor[3] = 1.0f;
+            outMat.specularColor[0] = 0.0f; outMat.specularColor[1] = 0.0f; outMat.specularColor[2] = 0.0f;
+            outMat.emissiveColor[0] = 0.0f; outMat.emissiveColor[1] = 0.0f; outMat.emissiveColor[2] = 0.0f;
+            outMat.power = 1.0f;
+            if (fMat) {
                 ReadMaterialProperties(fMat, outMat);
-                ctx->model->materials.push_back(outMat);
-                ctx->matMap[fMat] = matId;
-
                 TextureTransform tt;
                 GetMaterialTextureTransform(fMat, tt);
                 ctx->matTransforms[fMat] = tt;
@@ -2530,6 +2622,8 @@ static void ExportMeshNode(P_e3_NODE node, ExportContext* ctx) {
                               fMat, tt.m00, tt.m01, tt.m02, tt.m10, tt.m11, tt.m12);
                 }
             }
+            ctx->model->materials.push_back(outMat);
+            ctx->matMap[fMat] = matId;
         }
 
         // Face winding: swap 1 <-> 2 for OMSI coordinate reflection
