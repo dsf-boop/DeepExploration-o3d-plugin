@@ -28,6 +28,8 @@ jobs:
 
       - name: Run build script
         shell: cmd
+        env:
+          CXX: C:\msys64\mingw32\bin\g++.exe
         run: build.bat
 
       - name: Upload o3d.x3d artifact
