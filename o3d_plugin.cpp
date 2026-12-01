@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <cstdint>
 
 #define _DEBUG_LOG 1
 
