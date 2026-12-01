@@ -24,7 +24,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW32
-          path-type: minimal
+          path-type: strict
           update: false
           install: mingw-w64-i686-gcc
 
@@ -32,7 +32,9 @@ jobs:
         shell: cmd
         env:
           CXX: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\g++.exe
-        run: build.bat
+        run: |
+          set "PATH=${{ steps.msys2.outputs.msys2-location }}\mingw32\bin;%PATH%"
+          call build.bat
 
       - name: Upload o3d.x3d artifact
         uses: actions/upload-artifact@v4
