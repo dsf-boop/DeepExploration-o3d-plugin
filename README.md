@@ -4,6 +4,7 @@
 
 <p align="center">
    <a href="https://github.com/dsf-boop/DeepExploration-o3d-plugin/releases/latest"><img alt="version" src="https://img.shields.io/github/v/release/dsf-boop/DeepExploration-o3d-plugin?label=version&style=for-the-badge"></a>
+   <a href="https://github.com/dsf-boop/DeepExploration-o3d-plugin/actions/workflows/build.yml"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/dsf-boop/DeepExploration-o3d-plugin/build.yml?branch=main&style=for-the-badge&label=build"></a>
    <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/dsf-boop/DeepExploration-o3d-plugin?style=for-the-badge"></a>
 </p>
 
