@@ -20,16 +20,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup MSYS 32-bit MinGW-w64
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW32
+          path-type: minimal
           update: false
           install: mingw-w64-i686-gcc
 
       - name: Run build script
         shell: cmd
         env:
-          CXX: C:\msys64\mingw32\bin\g++.exe
+          CXX: ${{ steps.msys2.outputs.msys2-location }}\mingw32\bin\g++.exe
         run: build.bat
 
       - name: Upload o3d.x3d artifact
